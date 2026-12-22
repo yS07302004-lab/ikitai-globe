@@ -41,13 +41,15 @@ function readCache(): Cache {
 
 function toHit(r: NominatimResult): PlaceHit {
   const a = r.address ?? {};
+  const city = a.city ?? a.town ?? a.village ?? a.municipality ?? a.county ?? a.state ?? null;
+  const country = a.country ?? null;
+  const where = [country, city].filter(Boolean).join('・');
   return {
     title: r.name || r.display_name.split(',')[0],
-    detail: r.display_name,
+    // 住所は長いと末尾の国名が切れるので、国と街を先に出す
+    detail: where ? `${where}（${r.display_name}）` : r.display_name,
     spot: {
-      lat: Number(r.lat), lng: Number(r.lon), precision: 'exact',
-      city: a.city ?? a.town ?? a.village ?? a.municipality ?? a.county ?? a.state ?? null,
-      country: a.country ?? null,
+      lat: Number(r.lat), lng: Number(r.lon), precision: 'exact', city, country,
     },
   };
 }
