@@ -4,6 +4,8 @@ import type { Globe } from './globe';
 import { CREDITS } from './credits';
 import { loadCities, searchCities } from './cities';
 import { GeocodeError, searchPlaces } from './geocoder';
+import { findUrl, hostOf } from './link';
+import { shrinkPhoto } from './photo';
 
 type Child = Node | string | null | false;
 
@@ -19,6 +21,12 @@ const button = (label: string, className: string, onclick: () => void) =>
   h('button', { type: 'button', className, onclick }, label);
 
 const whereOf = (p: Place) => [p.country, p.city].filter(Boolean).join('・');
+
+/** 名前のないメモ（場所未定）を一覧で見分けるための見出し */
+const titleOf = (p: Place) => p.name || p.note || (p.url ? hostOf(p.url) : '写真だけのメモ');
+
+const linkTo = (url: string, text: string) =>
+  h('a', { className: 'link', href: url, target: '_blank', rel: 'noopener noreferrer' }, text);
 
 export function startUi(root: HTMLElement, globe: Globe, store: PlaceStore) {
   let places: Place[] = [];
@@ -65,14 +73,31 @@ export function startUi(root: HTMLElement, globe: Globe, store: PlaceStore) {
   function openDetail(pin: Pin) {
     openId = pin.id;
     globe.select(pin.id);
+    const photo = h('div', { className: 'photo', hidden: !pin.hasPhoto });
+    if (pin.hasPhoto) void showPhoto(photo, pin.id);
     showSheet(
+      photo,
       h('h2', {}, pin.name),
       whereOf(pin) !== '' && h('p', { className: 'where' }, whereOf(pin)),
       pin.note !== '' && h('p', { className: 'note' }, pin.note),
+      pin.url !== null && linkTo(pin.url, hostOf(pin.url)),
       h('div', { className: 'actions' },
         button('編集', 'plain', () => openForm(pin)),
         button('削除', 'plain danger', () => confirmDelete(pin))),
     );
+  }
+
+  /** 写真を読み込んで表示する */
+  async function showPhoto(box: HTMLElement, id: string) {
+    const blob = await store.photo(id).catch(() => null);
+    if (blob) box.replaceChildren(photoView(blob));
+    else box.replaceChildren(h('p', { className: 'hint' }, '写真を読み込めませんでした。'));
+  }
+
+  function photoView(blob: Blob) {
+    const src = URL.createObjectURL(blob);
+    const free = () => URL.revokeObjectURL(src);
+    return h('img', { src, alt: '写真', onload: free, onerror: free });
   }
 
   /** 押した範囲に複数のピンがあるとき */
@@ -86,9 +111,9 @@ export function startUi(root: HTMLElement, globe: Globe, store: PlaceStore) {
   }
 
   function row(p: Place, onclick: () => void) {
-    const sub = isPin(p) ? whereOf(p) : p.name ? p.note : '';
+    const sub = isPin(p) ? whereOf(p) : p.name ? p.note || (p.url ? hostOf(p.url) : '') : '';
     const b = button('', 'row', onclick);
-    b.append(h('span', { className: 'row-name' }, p.name || p.note), sub ? h('span', { className: 'row-sub' }, sub) : '');
+    b.append(h('span', { className: 'row-name' }, titleOf(p)), sub ? h('span', { className: 'row-sub' }, sub) : '');
     return b;
   }
 
@@ -124,7 +149,7 @@ export function startUi(root: HTMLElement, globe: Globe, store: PlaceStore) {
   function confirmDelete(place: Place) {
     const error = h('p', { className: 'error', role: 'alert' });
     const dialog = openDialog('confirm', '削除しますか',
-      h('p', { className: 'where' }, `「${place.name || place.note}」を削除します。元には戻せません。`),
+      h('p', { className: 'where' }, `「${titleOf(place)}」を削除します。元には戻せません。`),
       error,
       h('div', { className: 'actions' },
         button('やめる', 'plain', () => dialog.close()),
@@ -151,6 +176,60 @@ export function startUi(root: HTMLElement, globe: Globe, store: PlaceStore) {
     const search = button('検索', 'plain', () => void runSearch());
     const suggestions = h('div', { className: 'found' });
     const note = h('textarea', { id: 'note', rows: 2, value: place?.note ?? '' });
+    const url = h('input', {
+      id: 'url', type: 'text', inputMode: 'url', autocomplete: 'off', autocapitalize: 'off', spellcheck: false, value: place?.url ?? '',
+    });
+    const urlHint = h('p', { className: 'hint', role: 'status' });
+    const paste = button('貼り付け', 'plain', async () => {
+      urlHint.textContent = '';
+      let text: string;
+      try {
+        text = await navigator.clipboard.readText();
+      } catch {
+        urlHint.textContent = '自動では貼り付けられませんでした。入力欄を長押しして貼り付けてください。';
+        url.focus();
+        return;
+      }
+      const found = findUrl(text);
+      if (found) url.value = found;
+      else urlHint.textContent = 'コピーした内容にリンクがありません。';
+    });
+
+    /** undefined = 変更なし、null = 外す */
+    let photo: Blob | null | undefined;
+    let shrinking: Promise<void> | null = null;
+    const photoBox = h('div', { className: 'photo' });
+    const photoHint = h('p', { className: 'hint', role: 'status' });
+    const file = h('input', { id: 'photo', type: 'file', accept: 'image/*', className: 'file' });
+    const pickPhoto = h('label', { htmlFor: 'photo', className: 'plain pick' });
+    const dropPhoto = button('写真を外す', 'plain', () => {
+      photo = place?.hasPhoto ? null : undefined;
+      photoBox.replaceChildren();
+      photoHint.textContent = '';
+      showPhotoButtons(false);
+    });
+    function showPhotoButtons(has: boolean) {
+      pickPhoto.textContent = has ? '写真を替える' : '写真を選ぶ';
+      dropPhoto.hidden = !has;
+      photoBox.hidden = !has;
+    }
+    showPhotoButtons(place?.hasPhoto ?? false);
+    if (place?.hasPhoto) void showPhoto(photoBox, place.id);
+    file.addEventListener('change', () => {
+      const picked = file.files?.[0];
+      file.value = '';
+      if (!picked || shrinking) return;
+      photoHint.textContent = '写真を準備しています…';
+      shrinking = shrinkPhoto(picked).then((blob) => {
+        photo = blob;
+        photoBox.replaceChildren(photoView(blob));
+        photoHint.textContent = '';
+        showPhotoButtons(true);
+      }, () => {
+        photoHint.textContent = 'この写真は読み込めませんでした。別の写真を選んでください。';
+      }).finally(() => { shrinking = null; });
+    });
+
     const cityInput = h('input', { id: 'city', type: 'text', autocomplete: 'off', placeholder: '例：京都、Paris', enterKeyHint: 'done' });
     const cityList = h('div', { className: 'found' });
     const cityArea = h('div', { hidden: true }, h('label', { htmlFor: 'city' }, 'どの街に置きますか'), cityInput, cityList);
@@ -244,10 +323,28 @@ export function startUi(root: HTMLElement, globe: Globe, store: PlaceStore) {
     cityInput.addEventListener('input', () => void suggest(cityInput, cityList, 6, () => {}));
     cityInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
 
+    let saving = false;
     async function submit(asUndecided: boolean) {
-      const text = { name: name.value.trim(), note: note.value.trim() };
-      if (asUndecided ? !text.name && !text.note : !text.name) {
-        error.textContent = asUndecided ? '名前かひとことを入れてください。' : '場所の名前を入れてください。';
+      if (saving) return;
+      saving = true;
+      try {
+        await shrinking;
+        await save(asUndecided);
+      } finally {
+        saving = false;
+      }
+    }
+
+    async function save(asUndecided: boolean) {
+      const text = { name: name.value.trim(), note: note.value.trim(), url: findUrl(url.value) };
+      if (url.value.trim() && !text.url) {
+        error.textContent = 'リンクは http:// か https:// で始まるものを入れてください。';
+        url.focus();
+        return;
+      }
+      const hasPhoto = photo === undefined ? place?.hasPhoto ?? false : photo !== null;
+      if (asUndecided ? !text.name && !text.note && !text.url && !hasPhoto : !text.name) {
+        error.textContent = asUndecided ? '名前、リンク、ひとこと、写真のどれかを入れてください。' : '場所の名前を入れてください。';
         name.focus();
         return;
       }
@@ -261,9 +358,9 @@ export function startUi(root: HTMLElement, globe: Globe, store: PlaceStore) {
         precision: 'none', hasPhoto: false, createdAt: now, updatedAt: now,
       };
       const nowhere = { lat: null, lng: null, city: null, country: null, precision: 'none' as const };
-      const next: Place = { ...base, ...text, ...(asUndecided || !spot ? nowhere : spot), updatedAt: now };
+      const next: Place = { ...base, ...text, ...(asUndecided || !spot ? nowhere : spot), hasPhoto, updatedAt: now };
       try {
-        await store.save(next);
+        await store.save(next, photo);
       } catch {
         error.textContent = '保存できませんでした。もう一度押してください。';
         return;
@@ -279,7 +376,13 @@ export function startUi(root: HTMLElement, globe: Globe, store: PlaceStore) {
       h('label', { htmlFor: 'name' }, '場所の名前'),
       h('div', { className: 'with-button' }, name, search),
       suggestions,
+      h('label', { htmlFor: 'url' }, 'リンク'),
+      h('div', { className: 'with-button' }, url, paste), urlHint,
+      // 箱の中のものは詳細がないので、保存したリンクをここから開けるようにする
+      place !== null && !isPin(place) && place.url !== null && linkTo(place.url, 'リンクを開く'),
       h('label', { htmlFor: 'note' }, 'ひとこと'), note,
+      h('div', { className: 'caption' }, '写真'),
+      photoBox, h('div', { className: 'photo-actions' }, file, pickPhoto, dropPhoto), photoHint,
       chosen, error,
       h('button', { type: 'submit', className: 'primary' }, '保存する'),
       cityButton, cityArea,
