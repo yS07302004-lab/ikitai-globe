@@ -1,11 +1,9 @@
-import { isPin, type City, type Pin, type Place } from './types';
+import { isPin, type Pin, type Place, type Spot } from './types';
 import type { PlaceStore } from './store';
 import type { Globe } from './globe';
-import majorCities from './data/major-cities.json';
-
-// 段階3で都市の候補検索に置き換えるまでの、仮の選択肢
-const TRIAL = ['東京', '京都', '札幌', 'パリ', 'ローマ', 'ロンドン', 'ニューヨーク', 'バンコク', 'シドニー'];
-const trialCities = TRIAL.map((n) => (majorCities as City[]).find((c) => c.name === n)).filter((c) => c !== undefined);
+import { CREDITS } from './credits';
+import { loadCities, searchCities } from './cities';
+import { GeocodeError, searchPlaces } from './geocoder';
 
 type Child = Node | string | null | false;
 
@@ -118,7 +116,9 @@ export function startUi(root: HTMLElement, globe: Globe, store: PlaceStore) {
   function openSettings() {
     openDialog('page', '設定',
       h('h3', {}, '出典'),
-      h('p', { className: 'where' }, '地図・都市データ：Natural Earth（パブリックドメイン）'));
+      h('ul', { className: 'credits' }, ...CREDITS.map((c) => h('li', {},
+        `${c.use}：`, h('a', { href: c.url, target: '_blank', rel: 'noopener' }, c.name)))),
+      h('p', { className: 'hint' }, '「検索」を押すと、入力した場所の名前が OpenStreetMap の検索サービスに送られます。'));
   }
 
   function confirmDelete(place: Place) {
@@ -142,24 +142,117 @@ export function startUi(root: HTMLElement, globe: Globe, store: PlaceStore) {
 
   /** 追加と編集。place が null なら追加 */
   function openForm(place: Place | null) {
-    const name = h('input', { id: 'name', type: 'text', autocomplete: 'off', enterKeyHint: 'done', value: place?.name ?? '' });
+    /** 決まった場所。編集のときは今の場所から始まる */
+    let spot: Spot | null = place && isPin(place)
+      ? { lat: place.lat, lng: place.lng, city: place.city, country: place.country, precision: place.precision }
+      : null;
+
+    const name = h('input', { id: 'name', type: 'text', autocomplete: 'off', enterKeyHint: 'search', value: place?.name ?? '' });
+    const search = button('検索', 'plain', () => void runSearch());
+    const suggestions = h('div', { className: 'found' });
     const note = h('textarea', { id: 'note', rows: 2, value: place?.note ?? '' });
-    const city = h('select', { id: 'city' },
-      h('option', { value: '' }, place && isPin(place) ? 'いまの場所のまま' : '街を選ぶ'),
-      ...trialCities.map((c, i) => h('option', { value: String(i) }, `${c.name}（${c.country}）`)));
+    const cityInput = h('input', { id: 'city', type: 'text', autocomplete: 'off', placeholder: '例：京都、Paris', enterKeyHint: 'done' });
+    const cityList = h('div', { className: 'found' });
+    const cityArea = h('div', { hidden: true }, h('label', { htmlFor: 'city' }, 'どの街に置きますか'), cityInput, cityList);
+    const cityButton = button('この街に置く', 'plain wide', () => {
+      cityArea.hidden = !cityArea.hidden;
+      if (!cityArea.hidden) cityInput.focus();
+    });
+    const chosen = h('p', { className: 'chosen', role: 'status' });
     const error = h('p', { className: 'error', role: 'alert' });
 
+    function choose(next: Spot) {
+      spot = next;
+      suggestions.replaceChildren();
+      cityList.replaceChildren();
+      cityInput.value = '';
+      cityArea.hidden = true;
+      error.textContent = '';
+      showChosen();
+    }
+
+    function showChosen() {
+      const where = spot && [spot.country, spot.city].filter(Boolean).join('・');
+      chosen.textContent = !spot ? '' : `場所：${where || '地図上の地点'}${spot.precision === 'city' ? '（街の位置）' : ''}`;
+    }
+
+    function resultRow(title: string, sub: string, pick: () => void) {
+      const b = button('', 'row', pick);
+      b.append(h('span', { className: 'row-name' }, title), h('span', { className: 'row-sub' }, sub));
+      return h('li', {}, b);
+    }
+
+    /** 同梱の都市データから候補を出す（通信しない） */
+    async function suggest(input: HTMLInputElement, list: HTMLElement, limit: number, pick: (cityName: string) => void) {
+      const query = input.value;
+      const cities = await loadCities().catch(() => null);
+      if (input.value !== query) return;
+      if (!cities) {
+        list.replaceChildren(h('p', { className: 'hint' }, '街の一覧を読み込めませんでした。'));
+        return;
+      }
+      const hits = searchCities(cities, query, limit);
+      list.replaceChildren(...(hits.length
+        ? [h('ul', { className: 'list' }, ...hits.map((c) => resultRow(c.name, [c.country, c.region].filter(Boolean).join('・'), () => {
+          choose({ lat: c.lat, lng: c.lng, city: c.name, country: c.country, precision: 'city' });
+          pick(c.name);
+        })))]
+        : list === cityList && query.trim() ? [h('p', { className: 'hint' }, '見つかりません。近くの大きな街の名前を試してください。')] : []));
+    }
+
+    let searching = false;
+    async function runSearch() {
+      const query = name.value.trim();
+      if (searching) return;
+      if (!query) {
+        error.textContent = '場所の名前を入れてください。';
+        name.focus();
+        return;
+      }
+      searching = true;
+      search.disabled = true;
+      error.textContent = '';
+      suggestions.replaceChildren(h('p', { className: 'hint' }, '検索しています…'));
+      const fallback = '下の「この街に置く」か「場所未定に入れる」で保存できます。';
+      try {
+        const hits = await searchPlaces(query);
+        if (name.value.trim() !== query) return;
+        suggestions.replaceChildren(
+          hits.length
+            ? h('ul', { className: 'list' }, ...hits.map((r) => resultRow(r.title, r.detail, () => choose(r.spot))))
+            : h('p', { className: 'hint' }, `見つかりませんでした。${fallback}`),
+          h('p', { className: 'credit' }, h('a', {
+            href: 'https://www.openstreetmap.org/copyright', target: '_blank', rel: 'noopener',
+          }, '© OpenStreetMap contributors')));
+      } catch (e) {
+        if (name.value.trim() !== query) return;
+        const reason = e instanceof GeocodeError ? e.message : '検索できませんでした。';
+        suggestions.replaceChildren(h('p', { className: 'hint' }, `${reason}${fallback}`));
+      } finally {
+        searching = false;
+        search.disabled = false;
+      }
+    }
+
+    name.addEventListener('input', () => void suggest(name, suggestions, 4, (cityName) => { name.value = cityName; }));
+    // 変換を確定する Enter では検索しない
+    name.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      if (!e.isComposing && e.keyCode !== 229) void runSearch();
+    });
+    cityInput.addEventListener('input', () => void suggest(cityInput, cityList, 6, () => {}));
+    cityInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
+
     async function submit(asUndecided: boolean) {
-      const picked = city.value === '' ? null : trialCities[Number(city.value)];
       const text = { name: name.value.trim(), note: note.value.trim() };
-      const keeps = place !== null && isPin(place);
       if (asUndecided ? !text.name && !text.note : !text.name) {
         error.textContent = asUndecided ? '名前かひとことを入れてください。' : '場所の名前を入れてください。';
         name.focus();
         return;
       }
-      if (!asUndecided && !picked && !keeps) {
-        error.textContent = '街を選んでください。わからなければ「場所未定に入れる」を押してください。';
+      if (!asUndecided && !spot) {
+        error.textContent = '場所を決めてください。候補か検索結果から選ぶか、「この街に置く」を押してください。';
         return;
       }
       const now = Date.now();
@@ -167,11 +260,8 @@ export function startUi(root: HTMLElement, globe: Globe, store: PlaceStore) {
         id: crypto.randomUUID(), name: '', url: null, note: '', lat: null, lng: null, city: null, country: null,
         precision: 'none', hasPhoto: false, createdAt: now, updatedAt: now,
       };
-      const next: Place = { ...base, ...text, updatedAt: now };
-      if (asUndecided) Object.assign(next, { lat: null, lng: null, city: null, country: null, precision: 'none' });
-      else if (picked) {
-        Object.assign(next, { lat: picked.lat, lng: picked.lng, city: picked.name, country: picked.country, precision: 'city' });
-      }
+      const nowhere = { lat: null, lng: null, city: null, country: null, precision: 'none' as const };
+      const next: Place = { ...base, ...text, ...(asUndecided || !spot ? nowhere : spot), updatedAt: now };
       try {
         await store.save(next);
       } catch {
@@ -186,16 +276,19 @@ export function startUi(root: HTMLElement, globe: Globe, store: PlaceStore) {
     }
 
     const form = h('form', { noValidate: true, onsubmit: (e) => { e.preventDefault(); void submit(false); } },
-      h('label', { htmlFor: 'name' }, '場所の名前'), name,
+      h('label', { htmlFor: 'name' }, '場所の名前'),
+      h('div', { className: 'with-button' }, name, search),
+      suggestions,
       h('label', { htmlFor: 'note' }, 'ひとこと'), note,
-      h('label', { htmlFor: 'city' }, '街'), city,
-      h('p', { className: 'hint' }, '街はまだ見本だけです。次の段階で検索できるようになります。'),
-      error,
-      h('button', { type: 'submit', className: 'primary' }, place && isPin(place) ? '保存する' : 'この街に置く'),
+      chosen, error,
+      h('button', { type: 'submit', className: 'primary' }, '保存する'),
+      cityButton, cityArea,
       button('場所未定に入れる', 'plain wide', () => void submit(true)),
       // ピンの削除は詳細から。箱の中のものは詳細がないので、ここに置く
       place !== null && !isPin(place) && button('削除', 'plain wide danger', () => confirmDelete(place)));
     const dialog = openDialog('page', place ? '編集' : '行きたい場所を追加', form);
+    showChosen();
+    void loadCities().catch(() => {});
     if (!place) name.focus();
   }
 

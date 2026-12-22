@@ -27,3 +27,6 @@ export interface City {
   lat: number;
   rank: number;
 }
+
+/** 場所を決めた結果 */
+export type Spot = Pick<Pin, 'lat' | 'lng' | 'city' | 'country' | 'precision'>;
